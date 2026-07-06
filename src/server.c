@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <arpa/inet.h>
 #include "sockrpc/sockrpc.h"
 
 /**
@@ -46,6 +48,37 @@
  * @note Should be large enough for typical RPC messages
  */
 #define BUFFER_SIZE 4096
+
+/**
+ * @brief Maximum payload size for a single RPC message (16 MB)
+ * @note Prevents memory exhaustion from malformed length headers
+ */
+#define MAX_PAYLOAD_SIZE (16 * 1024 * 1024)
+
+/**
+ * @brief Buffered receive state for a single connection
+ *
+ * Tracks partial reads across multiple epoll events. Since epoll with
+ * edge-triggered mode may deliver data in fragments, this buffer accumulates
+ * bytes until a complete length-prefixed frame is available.
+ */
+typedef struct
+{
+    char buf[BUFFER_SIZE];  /**< Accumulation buffer */
+    size_t len;             /**< Current bytes in buffer */
+    uint32_t msg_len;       /**< Expected message length (0 = reading header) */
+    size_t header_read;     /**< Bytes read of 4-byte length header */
+    unsigned char header[4]; /**< Partial length header */
+} recv_buffered;
+
+/**
+ * @brief Per-connection state passed via epoll_data.ptr
+ */
+typedef struct
+{
+    int fd;
+    recv_buffered recv_state;
+} conn_info;
 
 /**
  * @brief Number of worker threads in the thread pool
@@ -115,38 +148,6 @@ static void set_nonblocking(int fd)
 }
 
 /**
- * @brief Reads all available data from a socket
- * @param fd Socket file descriptor
- * @param buffer Buffer to store read data
- * @param max_len Maximum number of bytes to read
- * @return Number of bytes read, or -1 on error
- *
- * Handles partial reads and common socket errors (EAGAIN, EINTR).
- * Ensures null-termination of the received data.
- */
-static ssize_t read_all(int fd, char *buffer, size_t max_len)
-{
-    size_t total = 0;
-    while (total < max_len - 1)
-    {
-        ssize_t n = read(fd, buffer + total, max_len - total - 1);
-        if (n == 0)
-            break; // EOF
-        if (n < 0)
-        {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                break;
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        total += n;
-    }
-    buffer[total] = '\0';
-    return total;
-}
-
-/**
  * @brief Writes all data to a socket
  * @param fd Socket file descriptor
  * @param buffer Data to write
@@ -176,6 +177,121 @@ static ssize_t write_all(int fd, const char *buffer, size_t len)
 }
 
 /**
+ * @brief Sends a message with length-prefix framing
+ * @param fd Socket file descriptor
+ * @param payload Message data to send
+ * @param payload_len Length of message data
+ * @return 0 on success, -1 on error
+ *
+ * Wire format: [4-byte big-endian length][payload bytes]
+ * The length field is a uint32_t in network byte order.
+ */
+static int send_framed_message(int fd, const char *payload, size_t payload_len)
+{
+    if (payload_len > MAX_PAYLOAD_SIZE)
+        return -1;
+
+    uint32_t net_len = htonl((uint32_t)payload_len);
+    /* Send 4-byte length header */
+    if (write_all(fd, (const char *)&net_len, sizeof(net_len)) != sizeof(net_len))
+        return -1;
+    /* Send payload */
+    if (payload_len > 0 && write_all(fd, payload, payload_len) != (ssize_t)payload_len)
+        return -1;
+    return 0;
+}
+
+/**
+ * @brief Receives a length-prefixed framed message
+ * @param fd Socket file descriptor
+ * @state Per-connection receive state (persists across epoll events)
+ * @param out Output pointer set to newly allocated message (caller must free)
+ * @param out_len Output pointer set to message length
+ * @return 1 if complete message received, 0 if need more data, -1 on error/EOF
+ *
+ * Wire format: [4-byte big-endian length][payload bytes]
+ * Accumulates data across multiple epoll events until a full frame arrives.
+ * Returns the payload (without the length header) via out/out_len.
+ */
+static int recv_framed_message(int fd, recv_buffered *state, char **out, size_t *out_len)
+{
+    while (1)
+    {
+        /* Phase 1: Read the 4-byte length header */
+        if (state->msg_len == 0)
+        {
+            while (state->header_read < 4)
+            {
+                ssize_t n = read(fd, state->header + state->header_read, 4 - state->header_read);
+                if (n == 0)
+                    return -1; /* EOF */
+                if (n < 0)
+                {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        return 0; /* Need more data */
+                    if (errno == EINTR)
+                        continue;
+                    return -1;
+                }
+                state->header_read += n;
+            }
+
+            /* Decode length */
+            state->msg_len = ntohl(*(uint32_t *)state->header);
+            state->header_read = 0;
+
+            if (state->msg_len > MAX_PAYLOAD_SIZE)
+                return -1; /* Sanity check */
+            if (state->msg_len == 0)
+            {
+                /* Empty message — treat as protocol error */
+                state->msg_len = 0;
+                return -1;
+            }
+            /* Fall through to Phase 2 */
+        }
+
+        /* Phase 2: Read the payload */
+        while (state->len < state->msg_len)
+        {
+            size_t remaining = state->msg_len - state->len;
+            size_t to_read = remaining < (BUFFER_SIZE - state->len) ? remaining : (BUFFER_SIZE - state->len - 1);
+            if (to_read == 0)
+                to_read = 1; /* Shouldn't happen but guard */
+
+            ssize_t n = read(fd, state->buf + state->len, to_read);
+            if (n == 0)
+                return -1; /* EOF mid-message */
+            if (n < 0)
+            {
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    return 0; /* Need more data */
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+            state->len += n;
+        }
+
+        /* Complete message received */
+        state->buf[state->len] = '\0';
+        *out = malloc(state->len + 1);
+        if (!*out)
+            return -1;
+        memcpy(*out, state->buf, state->len);
+        (*out)[state->len] = '\0';
+        *out_len = state->len;
+
+        /* Reset state for next message */
+        state->len = 0;
+        state->msg_len = 0;
+        state->header_read = 0;
+
+        return 1;
+    }
+}
+
+/**
  * @brief Selects the next worker thread for a new connection
  * @param server Server context
  * @return Pointer to selected worker context
@@ -197,37 +313,59 @@ static worker_context *select_worker(sockrpc_server *server)
  * @brief Handles an RPC request from a client
  * @param server Server context
  * @param worker Worker context handling the request
- * @param client_fd Client socket file descriptor
+ * @param conn Connection info (contains fd and persistent recv state)
  *
  * Processes a single RPC request:
- * 1. Reads request data
+ * 1. Reads a complete framed message (length-prefixed)
  * 2. Parses JSON message
  * 3. Looks up method handler
  * 4. Executes handler
- * 5. Sends response
+ * 5. Sends framed response
  *
+ * @note Returns without decrementing connection count if message is incomplete
+ *       (epoll will re-trigger when more data arrives)
  * @note Handles its own memory management for JSON objects
  */
-static void handle_client_request(sockrpc_server *server, worker_context *worker, int client_fd)
+static void handle_client_request(sockrpc_server *server, worker_context *worker, conn_info *conn)
 {
-    char buffer[BUFFER_SIZE];
-    ssize_t n = read_all(client_fd, buffer, BUFFER_SIZE);
+    char *message = NULL;
+    size_t msg_len = 0;
+    int rc = recv_framed_message(conn->fd, &conn->recv_state, &message, &msg_len);
 
-    if (n <= 0)
+    if (rc == 0)
     {
-        pthread_mutex_lock(&worker->mutex);
-        worker->num_connections--;
-        pthread_mutex_unlock(&worker->mutex);
+        /* Incomplete message — more data needed, epoll will re-trigger */
         return;
     }
 
-    cJSON *request = cJSON_Parse(buffer);
+    if (rc < 0 || message == NULL)
+    {
+        /* Error or EOF — close connection */
+        free(message);
+        pthread_mutex_lock(&worker->mutex);
+        worker->num_connections--;
+        pthread_mutex_unlock(&worker->mutex);
+        epoll_ctl(worker->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
+        close(conn->fd);
+        free(conn);
+        return;
+    }
+
+    cJSON *request = cJSON_Parse(message);
+    free(message);
+
     if (!request)
     {
         return;
     }
 
-    const char *method = cJSON_GetObjectItem(request, "method")->valuestring;
+    cJSON *method_item = cJSON_GetObjectItem(request, "method");
+    if (!method_item || !cJSON_IsString(method_item))
+    {
+        cJSON_Delete(request);
+        return;
+    }
+    const char *method = method_item->valuestring;
     cJSON *params = cJSON_GetObjectItem(request, "params");
 
     cJSON *result = NULL;
@@ -254,7 +392,7 @@ static void handle_client_request(sockrpc_server *server, worker_context *worker
     if (result)
     {
         char *response = cJSON_Print(result);
-        write_all(client_fd, response, strlen(response));
+        send_framed_message(conn->fd, response, strlen(response));
         free(response);
         cJSON_Delete(result);
     }
@@ -294,8 +432,8 @@ static void *worker_routine(void *arg)
 
         for (int i = 0; i < nfds; i++)
         {
-            int fd = events[i].data.fd;
-            handle_client_request(server, worker, fd);
+            conn_info *conn = (conn_info *)events[i].data.ptr;
+            handle_client_request(server, worker, conn);
         }
     }
 
@@ -338,13 +476,23 @@ static void *acceptor_routine(void *arg)
         // Select worker using round-robin
         worker_context *worker = select_worker(server);
 
+        // Allocate per-connection state
+        conn_info *conn = calloc(1, sizeof(conn_info));
+        if (!conn)
+        {
+            close(client_fd);
+            continue;
+        }
+        conn->fd = client_fd;
+
         // Add connection to worker's epoll
         struct epoll_event ev = {
             .events = EPOLLIN | EPOLLET,
-            .data.fd = client_fd};
+            .data.ptr = conn};
 
         if (epoll_ctl(worker->epoll_fd, EPOLL_CTL_ADD, client_fd, &ev) == -1)
         {
+            free(conn);
             close(client_fd);
             continue;
         }
