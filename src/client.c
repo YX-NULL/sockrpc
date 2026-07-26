@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <errno.h>
+#include <arpa/inet.h>
 #include "sockrpc/sockrpc.h"
 
 /**
@@ -29,6 +32,100 @@
  * @note Should match server's BUFFER_SIZE for optimal operation
  */
 #define BUFFER_SIZE 4096
+
+/**
+ * @brief Maximum payload size for a single RPC message (16 MB)
+ */
+#define MAX_PAYLOAD_SIZE (16 * 1024 * 1024)
+
+/**
+ * @brief Writes all data to a socket
+ */
+static ssize_t write_all(int fd, const char *buffer, size_t len)
+{
+    size_t total = 0;
+    while (total < len)
+    {
+        ssize_t n = write(fd, buffer + total, len - total);
+        if (n <= 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        total += n;
+    }
+    return total;
+}
+
+/**
+ * @brief Reads all data from a socket
+ */
+static ssize_t read_all(int fd, char *buffer, size_t max_len)
+{
+    size_t total = 0;
+    while (total < max_len)
+    {
+        ssize_t n = read(fd, buffer + total, max_len - total);
+        if (n == 0)
+            break;
+        if (n < 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        total += n;
+    }
+    return total;
+}
+
+/**
+ * @brief Sends a message with length-prefix framing
+ */
+static int send_framed_message(int fd, const char *payload, size_t payload_len)
+{
+    if (payload_len > MAX_PAYLOAD_SIZE)
+        return -1;
+
+    uint32_t net_len = htonl((uint32_t)payload_len);
+    if (write_all(fd, (const char *)&net_len, sizeof(net_len)) != sizeof(net_len))
+        return -1;
+    if (payload_len > 0 && write_all(fd, payload, payload_len) != (ssize_t)payload_len)
+        return -1;
+    return 0;
+}
+
+/**
+ * @brief Receives a length-prefixed framed message (blocking)
+ */
+static char *recv_framed_message(int fd, size_t *out_len)
+{
+    unsigned char header[4];
+    if (read_all(fd, (char *)header, 4) != 4)
+        return NULL;
+
+    uint32_t msg_len = ntohl(*(uint32_t *)header);
+    if (msg_len == 0 || msg_len > MAX_PAYLOAD_SIZE)
+        return NULL;
+
+    char *buf = malloc(msg_len + 1);
+    if (!buf)
+        return NULL;
+
+    if (read_all(fd, buf, msg_len) != (ssize_t)msg_len)
+    {
+        free(buf);
+        return NULL;
+    }
+    buf[msg_len] = '\0';
+    *out_len = msg_len;
+    return buf;
+}
 
 /**
  * @brief Client context structure
@@ -148,19 +245,29 @@ cJSON *sockrpc_client_call_sync(sockrpc_client *client, const char *method, cJSO
     // Only lock the socket operations
     pthread_mutex_lock(&client->mutex);
 
-    write(client->fd, request_str, strlen(request_str));
+    int send_ok = send_framed_message(client->fd, request_str, strlen(request_str));
     free(request_str);
 
-    char buffer[BUFFER_SIZE];
-    ssize_t n = read(client->fd, buffer, BUFFER_SIZE);
+    if (send_ok != 0)
+    {
+        pthread_mutex_unlock(&client->mutex);
+        return NULL;
+    }
+
+    size_t msg_len = 0;
+    char *response = recv_framed_message(client->fd, &msg_len);
 
     pthread_mutex_unlock(&client->mutex);
 
-    if (n <= 0)
+    if (!response || msg_len == 0)
+    {
+        free(response);
         return NULL;
+    }
 
-    buffer[n] = '\0';
-    return cJSON_Parse(buffer);
+    cJSON *result = cJSON_Parse(response);
+    free(response);
+    return result;
 }
 
 /**
