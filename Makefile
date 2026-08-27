@@ -49,6 +49,10 @@ test: $(LIB)
 	LD_LIBRARY_PATH=$(LIB_DIR) $(VALGRIND) $(VALGRIND_FLAGS) \
 		--log-file=tests/valgrind-unit.txt tests/test_suite
 	@echo "Valgrind unit test output saved to tests/valgrind-unit.txt"
+	@echo "Running boundary tests with valgrind..."
+	LD_LIBRARY_PATH=$(LIB_DIR) $(VALGRIND) $(VALGRIND_FLAGS) \
+		--log-file=tests/valgrind-boundary.txt tests/boundary_test
+	@echo "Valgrind boundary test output saved to tests/valgrind-boundary.txt"
 	@echo "Running stress test with valgrind..."
 	LD_LIBRARY_PATH=$(LIB_DIR) $(VALGRIND) $(VALGRIND_FLAGS) \
 		--log-file=tests/valgrind-stress.txt tests/stress_test
@@ -59,6 +63,8 @@ test-fast: $(LIB)
 	$(MAKE) -C tests
 	@echo "Running unit tests..."
 	LD_LIBRARY_PATH=$(LIB_DIR) tests/test_suite
+	@echo "\nRunning boundary tests..."
+	LD_LIBRARY_PATH=$(LIB_DIR) tests/boundary_test
 	@echo "\nRunning stress test..."
 	LD_LIBRARY_PATH=$(LIB_DIR) tests/stress_test
 

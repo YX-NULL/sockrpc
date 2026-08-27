@@ -7,9 +7,10 @@ MATH_LIBS = -lm
 # Test executables
 TEST_SUITE = test_suite
 STRESS_TEST = stress_test
+BOUNDARY_TEST = boundary_test
 
 # Default target
-all: $(TEST_SUITE) $(STRESS_TEST)
+all: $(TEST_SUITE) $(STRESS_TEST) $(BOUNDARY_TEST)
 
 # Compile unit test suite
 $(TEST_SUITE): test_suite.c
@@ -19,8 +20,12 @@ $(TEST_SUITE): test_suite.c
 $(STRESS_TEST): stress_test.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS) $(MATH_LIBS)
 
+# Compile boundary test
+$(BOUNDARY_TEST): boundary_test.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 # Clean build files
 clean:
-	rm -f $(TEST_SUITE) $(STRESS_TEST) valgrind-*.txt
+	rm -f $(TEST_SUITE) $(STRESS_TEST) $(BOUNDARY_TEST) valgrind-*.txt
 
 .PHONY: all clean

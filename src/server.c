@@ -222,6 +222,21 @@ static int recv_framed_message(int fd, recv_buffered *state, char **out, size_t 
         {
             while (state->header_read < 4)
             {
+                /* Check buffer first (leftover from coalesced read) */
+                if (state->len > 0)
+                {
+                    size_t needed = 4 - state->header_read;
+                    size_t avail = state->len < needed ? state->len : needed;
+                    memcpy(state->header + state->header_read, state->buf, avail);
+                    /* Shift remaining bytes to front of buffer */
+                    memmove(state->buf, state->buf + avail, state->len - avail);
+                    state->len -= avail;
+                    state->header_read += avail;
+                    if (state->header_read < 4)
+                        continue; /* Need more from socket */
+                    break; /* Got full header */
+                }
+                /* Buffer empty — read from socket */
                 ssize_t n = read(fd, state->header + state->header_read, 4 - state->header_read);
                 if (n == 0)
                     return -1; /* EOF */
@@ -282,8 +297,17 @@ static int recv_framed_message(int fd, recv_buffered *state, char **out, size_t 
         (*out)[state->len] = '\0';
         *out_len = state->len;
 
-        /* Reset state for next message */
-        state->len = 0;
+        /* Reset state for next message — preserve leftover bytes */
+        if (state->len > state->msg_len)
+        {
+            size_t leftover = state->len - state->msg_len;
+            memmove(state->buf, state->buf + state->msg_len, leftover);
+            state->len = leftover;
+        }
+        else
+        {
+            state->len = 0;
+        }
         state->msg_len = 0;
         state->header_read = 0;
 
@@ -330,74 +354,78 @@ static void handle_client_request(sockrpc_server *server, worker_context *worker
 {
     char *message = NULL;
     size_t msg_len = 0;
-    int rc = recv_framed_message(conn->fd, &conn->recv_state, &message, &msg_len);
 
-    if (rc == 0)
+    while (1)
     {
-        /* Incomplete message — more data needed, epoll will re-trigger */
-        return;
-    }
+        int rc = recv_framed_message(conn->fd, &conn->recv_state, &message, &msg_len);
 
-    if (rc < 0 || message == NULL)
-    {
-        /* Error or EOF — close connection */
-        free(message);
-        pthread_mutex_lock(&worker->mutex);
-        worker->num_connections--;
-        pthread_mutex_unlock(&worker->mutex);
-        epoll_ctl(worker->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
-        close(conn->fd);
-        free(conn);
-        return;
-    }
-
-    cJSON *request = cJSON_Parse(message);
-    free(message);
-
-    if (!request)
-    {
-        return;
-    }
-
-    cJSON *method_item = cJSON_GetObjectItem(request, "method");
-    if (!method_item || !cJSON_IsString(method_item))
-    {
-        cJSON_Delete(request);
-        return;
-    }
-    const char *method = method_item->valuestring;
-    cJSON *params = cJSON_GetObjectItem(request, "params");
-
-    cJSON *result = NULL;
-    rpc_handler found_handler = NULL;
-
-    // Find the handler while holding the lock
-    pthread_mutex_lock(&server->mutex);
-    for (size_t i = 0; i < server->method_count; i++)
-    {
-        if (strcmp(server->methods[i].name, method) == 0)
+        if (rc == 0)
         {
-            found_handler = server->methods[i].handler;
-            break;
+            /* Incomplete message — more data needed, epoll will re-trigger */
+            free(message);
+            return;
         }
-    }
-    pthread_mutex_unlock(&server->mutex);
 
-    // Execute handler outside the critical section
-    if (found_handler)
-    {
-        result = found_handler(params);
-    }
+        if (rc < 0 || message == NULL)
+        {
+            /* Error or EOF — close connection */
+            free(message);
+            pthread_mutex_lock(&worker->mutex);
+            worker->num_connections--;
+            pthread_mutex_unlock(&worker->mutex);
+            epoll_ctl(worker->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
+            close(conn->fd);
+            free(conn);
+            return;
+        }
 
-    if (result)
-    {
-        char *response = cJSON_Print(result);
-        send_framed_message(conn->fd, response, strlen(response));
-        free(response);
-        cJSON_Delete(result);
-    }
+        cJSON *request = cJSON_Parse(message);
+        free(message);
+        message = NULL;
 
-    cJSON_Delete(request);
+        if (!request)
+        {
+            continue; /* Parse error, try next message */
+        }
+
+        cJSON *method_item = cJSON_GetObjectItem(request, "method");
+        if (!method_item || !cJSON_IsString(method_item))
+        {
+            cJSON_Delete(request);
+            continue;
+        }
+        const char *method = method_item->valuestring;
+        cJSON *params = cJSON_GetObjectItem(request, "params");
+
+        cJSON *result = NULL;
+        rpc_handler found_handler = NULL;
+
+        pthread_mutex_lock(&server->mutex);
+        for (size_t i = 0; i < server->method_count; i++)
+        {
+            if (strcmp(server->methods[i].name, method) == 0)
+            {
+                found_handler = server->methods[i].handler;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&server->mutex);
+
+        if (found_handler)
+        {
+            result = found_handler(params);
+        }
+
+        if (result)
+        {
+            char *response = cJSON_Print(result);
+            send_framed_message(conn->fd, response, strlen(response));
+            free(response);
+            cJSON_Delete(result);
+        }
+
+        cJSON_Delete(request);
+    }
 }
 
 /**
